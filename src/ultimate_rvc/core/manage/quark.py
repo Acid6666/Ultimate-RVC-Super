@@ -7,6 +7,8 @@ user's own cookie, which is stored locally with restrictive permissions.
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 import json
 import os
 import random
@@ -14,7 +16,6 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
 
 import requests
 
@@ -73,17 +74,35 @@ def normalize_cookie(raw: str) -> str:
     return raw
 
 
-def save_quark_cookie(cookie: str) -> str:
-    """Persist the user's Quark cookie with 0600 permissions."""
-    cookie = normalize_cookie(cookie)
-    if not cookie:
-        raise QuarkError("Cookie 不能为空。")
+def _cookie_to_pairs(cookie: str) -> dict[str, str]:
+    """Parse a ``name=value; ...`` header into an ordered name/value mapping."""
+    pairs: dict[str, str] = {}
+    for part in cookie.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        if name.strip():
+            pairs[name.strip()] = value
+    return pairs
+
+
+def _write_cookie_file(cookie: str) -> None:
+    """Write a cookie header to the config file with 0600 permissions."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     COOKIE_FILE.write_text(
         json.dumps({"cookie": cookie}, ensure_ascii=False),
         encoding="utf-8",
     )
-    os.chmod(COOKIE_FILE, 0o600)
+    Path(COOKIE_FILE).chmod(0o600)
+
+
+def save_quark_cookie(cookie: str) -> str:
+    """Persist the user's Quark cookie with 0600 permissions."""
+    cookie = normalize_cookie(cookie)
+    if not cookie:
+        raise QuarkError("Cookie 不能为空。")
+    _write_cookie_file(cookie)
     return f"Cookie 已保存到 {COOKIE_FILE}（权限 600）。"
 
 
@@ -119,6 +138,20 @@ def has_quark_cookie() -> bool:
     return True
 
 
+def verify_quark_cookie() -> str:
+    """Check the stored cookie against the Quark API and report its state."""
+    if not has_quark_cookie():
+        return "未配置，请前往 Settings 保存"
+    try:
+        account = QuarkClient().get_account()
+    except QuarkError as exc:
+        return f"失效：{exc}"
+    member = str(account.get("member_type") or "普通用户")
+    nickname = str(account.get("nickname") or "").strip()
+    who = f"{nickname}，" if nickname else ""
+    return f"有效（{who}{member}）"
+
+
 def _parse_share_url(url: str) -> tuple[str, str]:
     match = re.search(r"/s/([A-Za-z0-9]+)", url)
     if not match:
@@ -145,18 +178,82 @@ def _find_download_url(obj: Any) -> str | None:
     return None
 
 
+def _oss_error(response: requests.Response) -> str:
+    """Extract a readable message from a failed Quark CDN response."""
+    text = response.content.decode("utf-8", "ignore")
+    code = re.search(r"<Code>(.*?)</Code>", text)
+    message = re.search(r"<Message>(.*?)</Message>", text)
+    parts = [match.group(1).strip() for match in (code, message) if match]
+    return " - ".join(parts) if parts else " ".join(text.split())[:200]
+
+
+def _download_error_message(status: int, detail: str) -> str:
+    """Build a user-facing message for a failed CDN download."""
+    lowered = detail.lower()
+    if status in (401, 403) and ("auth" in lowered or "login" in lowered):
+        return (
+            "夸克下载鉴权失效（__puus 登录凭证已过期），请到 Settings → Quark Drive "
+            f"重新保存 Cookie 后重试。(HTTP {status}: {detail})"
+        )
+    return f"下载失败，HTTP {status}" + (f": {detail}" if detail else "")
+
+
 class QuarkClient:
     """Small client for the private Quark Drive web API."""
 
-    def __init__(self, cookie: str | None = None) -> None:
+    def __init__(
+        self,
+        cookie: str | None = None,
+        *,
+        persist_cookie: bool = True,
+    ) -> None:
+        # Quark rotates the `__puus` login cookie on nearly every response and
+        # the download CDN rejects stale values with HTTP 403 (`auth expired`).
+        # The cookie is therefore tracked here and kept in sync with the
+        # `Set-Cookie` headers, instead of being frozen into the session header.
+        self._cookies = _cookie_to_pairs(normalize_cookie(cookie or load_quark_cookie()))
+        self._persist_cookie = persist_cookie and cookie is None
         self.session = requests.Session()
         self.session.headers.update(
             {
                 "User-Agent": USER_AGENT,
-                "Cookie": cookie or load_quark_cookie(),
                 "Referer": "https://pan.quark.cn/",
+                "Origin": "https://pan.quark.cn",
             },
         )
+        self._apply_cookie()
+
+    @property
+    def cookie_header(self) -> str:
+        """Current cookie header value, including rotated cookies."""
+        return "; ".join(f"{name}={value}" for name, value in self._cookies.items())
+
+    def _apply_cookie(self) -> None:
+        self.session.headers["Cookie"] = self.cookie_header
+
+    def _sync_cookies(self, response: requests.Response) -> None:
+        """Adopt cookies (notably a rotated ``__puus``) from a response."""
+        changed = False
+        puus_changed = False
+        for name, value in response.cookies.items():
+            if not name or not value or self._cookies.get(name) == value:
+                continue
+            self._cookies[name] = value
+            changed = True
+            if name == "__puus":
+                puus_changed = True
+        if not changed:
+            return
+        self._apply_cookie()
+        if puus_changed and self._persist_cookie:
+            try:
+                _write_cookie_file(self.cookie_header)
+            except OSError:
+                pass
+
+    def refresh_auth(self) -> None:
+        """Renew the download auth cookie that the CDN validates."""
+        self._get("/1/clouddrive/config")
 
     def _request(
         self,
@@ -176,6 +273,7 @@ class QuarkClient:
             )
         except requests.RequestException as exc:
             raise QuarkError(f"请求夸克网盘失败: {exc}") from exc
+        self._sync_cookies(response)
         try:
             payload = response.json()
         except ValueError as exc:
@@ -208,6 +306,11 @@ class QuarkClient:
     @staticmethod
     def _items(payload: dict[str, Any]) -> list[dict[str, Any]]:
         return list((payload.get("data") or {}).get("list") or [])
+
+    def get_account(self) -> dict[str, Any]:
+        """Get the signed-in account info, which also proves the cookie works."""
+        payload, _ = self._get("/1/clouddrive/member")
+        return dict(payload.get("data") or {})
 
     def list_directory(self, fid: str = "0") -> list[dict[str, Any]]:
         """List all entries of a directory in the user's own drive."""
@@ -405,6 +508,29 @@ class QuarkClient:
             raise QuarkError(f"未能从夸克响应中获取下载直链: {payload}")
         return url
 
+    def _open_download(self, fid: str) -> requests.Response:
+        """Open a streaming response for one file, renewing auth on 403."""
+        status = 0
+        detail = ""
+        for attempt in range(2):
+            url = self.get_download_url(fid)
+            try:
+                response = self.session.get(url, stream=True, timeout=120)
+            except requests.RequestException as exc:
+                raise QuarkError(f"下载文件失败: {exc}") from exc
+            if response.status_code in (200, 206):
+                return response
+            status = response.status_code
+            detail = _oss_error(response)
+            response.close()
+            # The CDN validates a rotated login cookie; a stale one yields 403
+            # with "auth expired". Renewing it and retrying usually succeeds.
+            if attempt == 0 and status in (401, 403):
+                self.refresh_auth()
+                continue
+            raise QuarkError(_download_error_message(status, detail))
+        raise QuarkError(_download_error_message(status, detail))
+
     def download_file(
         self,
         fid: str,
@@ -413,26 +539,25 @@ class QuarkClient:
         label: str = "",
     ) -> Path:
         """Stream one file to ``destination``."""
-        url = self.get_download_url(fid)
+        response = self._open_download(fid)
         try:
-            with self.session.get(url, stream=True, timeout=120) as response:
-                if response.status_code not in (200, 206):
-                    raise QuarkError(f"下载失败，HTTP {response.status_code}")
-                total = int(response.headers.get("Content-Length") or 0)
-                downloaded = 0
-                with destination.open("wb") as output:
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        if not chunk:
-                            continue
-                        output.write(chunk)
-                        downloaded += len(chunk)
-                        if progress and total:
-                            progress(
-                                min(0.99, downloaded / total),
-                                desc=f"下载 {label or destination.name}",
-                            )
+            total = int(response.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with destination.open("wb") as output:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    output.write(chunk)
+                    downloaded += len(chunk)
+                    if progress and total:
+                        progress(
+                            min(0.99, downloaded / total),
+                            desc=f"下载 {label or destination.name}",
+                        )
         except requests.RequestException as exc:
             raise QuarkError(f"下载文件失败: {exc}") from exc
+        finally:
+            response.close()
         return destination
 
 

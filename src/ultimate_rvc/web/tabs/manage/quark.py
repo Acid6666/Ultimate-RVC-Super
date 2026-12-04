@@ -17,6 +17,7 @@ from ultimate_rvc.core.manage.quark import (
     has_quark_cookie,
     import_quark_models,
     list_quark_items,
+    verify_quark_cookie,
 )
 from ultimate_rvc.web.common import exception_harness, update_dropdowns
 
@@ -106,7 +107,7 @@ def _download(
 
 
 def _refresh_status() -> str:
-    return "已配置" if has_quark_cookie() else "未配置，请前往 Settings 保存"
+    return verify_quark_cookie()
 
 
 def render(total_config: TotalConfig) -> gr.Textbox:
